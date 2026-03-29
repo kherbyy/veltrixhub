@@ -1,0 +1,1763 @@
+local Players = game:GetService("Players")
+local LocalPlayer = Players.LocalPlayer
+
+local RunService = game:GetService("RunService")
+local PathfindingService = game:GetService("PathfindingService")
+local Camera = workspace.CurrentCamera
+local VirtualInput = game:GetService("VirtualInputManager")
+local VirtualUser = game:GetService("VirtualUser")
+
+local Luna = loadstring(game:HttpGet("https://raw.githubusercontent.com/Nebula-Softworks/Luna-Interface-Suite/refs/heads/master/source.lua", true))()
+
+local CONFIG = {
+    enabled = true,
+    maxDistance = 9999,
+    tracerThickness = 2,
+    showDistance = true,
+    useGlow = true,
+    tracerMode = "center",
+    showPathVisuals = true,
+    clickCount = 4,
+    scanInterval = 0.5,
+    
+    stuckThreshold = 0.4,
+    stuckTimeBeforeRecalc = 0.8,
+    stuckTimeBeforeBackup = 1.5,
+    obstacleCheckAhead = 8,
+    minRecalcInterval = 1.5,
+    maxRecalcInterval = 10,
+    
+    backupDistance = 8,
+    backupTimeout = 2,
+    maxConsecutiveStucks = 3,
+    momentumJumpDistance = 6,
+    
+    terrainCoverEnabled = true,
+    terrainMaterial = Enum.Material.Sand,
+    coverHeight = 3,
+    coverCheckRadius = 80,
+    coverSegmentSize = 6,
+    waterDetectionDepth = 50,
+    autoScanWater = true,
+    scanWaterInterval = 5,
+    
+    maxAttempts = 30,
+    maxPathTime = 120,
+    waypointReachDist = 3.5,
+    
+    obstacleMemoryTime = 45,
+    maxBlockedZones = 40,
+    blockedZoneRadius = 5,
+    failedPathMemoryTime = 30,
+    
+    ladderEnabled = true,
+    ladderDetectionRadius = 100,
+    ladderClimbTimeout = 20,
+    
+    antiAfk = true,
+    continuousMovement = true,
+    respawnRecoveryTime = 1.5,
+    maxFailuresBeforeSkip = 5,
+    skipDuration = 60,
+}
+
+local tracers = {}
+local blockedZones = {}
+local skippedEggs = {}
+local eggAttempts = {}
+local cachedLadders = {}
+local currentPathParts = {}
+local failedPaths = {}
+
+local coveredWaterRegions = {}
+local lastWaterScan = 0
+local terrainCoverPositions = {}
+
+local currentPath = nil
+local currentWaypointIndex = 1
+local lastRecalcTime = 0
+local lastPosition = nil
+local lastMoveTime = 0
+local stuckStartTime = nil
+local totalRecalcs = 0
+local consecutiveStucks = 0
+local lastStuckPosition = nil
+local triedDirections = {}
+
+local isWalking = false
+local isCollecting = false
+local isClimbing = false
+local isRespawning = false
+local isBackingUp = false
+local currentTargetEgg = nil
+local currentLadder = nil
+local characterVersion = 0
+local lastLadderScan = 0
+local scanCooldown = 0
+local time = 0
+
+local antiAfkConn = nil
+local charConn = nil
+local charDiedConn = nil
+
+local Window = Luna:CreateWindow({
+	Name = "Veltrix",
+	Subtitle = "Smart Pathfinding",
+	LogoID = nil,
+	LoadingEnabled = true,
+	LoadingTitle = "Veltrix",
+	LoadingSubtitle = "Loading...",
+	ConfigSettings = {
+		RootFolder = nil,
+		ConfigFolder = "Veltrix"
+	},
+	KeySystem = true,
+	KeySettings = {
+		Title = "Veltrix",
+		Subtitle = "Key System",
+		Note = "Enter the key to access Veltrix. Key: veltrix123",
+		SaveInRoot = false,
+		SaveKey = true,
+		Key = {"veltrix123"},
+		SecondAction = {
+			Enabled = true,
+			Type = "Link",
+			Parameter = ""
+		}
+	}
+})
+
+Window:CreateHomeTab({
+	SupportedExecutors = {"Synapse X", "Krnl", "ProtoSmasher"},
+	DiscordInvite = "veltrix",
+	Icon = 1
+})
+
+local function startAntiAfk()
+    if antiAfkConn then return end
+    antiAfkConn = LocalPlayer.Idled:Connect(function()
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton2(Vector2.new())
+    end)
+end
+
+local function stopAntiAfk()
+    if antiAfkConn then
+        antiAfkConn:Disconnect()
+        antiAfkConn = nil
+    end
+end
+
+if CONFIG.antiAfk then startAntiAfk() end
+
+local function eggValid(egg)
+    if not egg then return false end
+    local ok, r = pcall(function() return egg.Parent == workspace end)
+    return ok and r
+end
+
+local function getEggPos(egg)
+    if not eggValid(egg) then return nil end
+    local ok, p = pcall(function() return egg.Position end)
+    return ok and p or nil
+end
+
+local function isSkipped(egg)
+    local d = skippedEggs[egg]
+    if not d then return false end
+    if tick() - d.time > CONFIG.skipDuration then
+        skippedEggs[egg] = nil
+        eggAttempts[egg] = nil
+        return false
+    end
+    return true
+end
+
+local function markSkipped(egg, reason)
+    skippedEggs[egg] = { time = tick(), reason = reason or "failed" }
+end
+
+local function addAttempt(egg)
+    eggAttempts[egg] = (eggAttempts[egg] or 0) + 1
+    return eggAttempts[egg] >= CONFIG.maxFailuresBeforeSkip
+end
+
+local function clickAt(x, y)
+    pcall(function()
+        VirtualInput:SendMouseButtonEvent(x, y, 0, true, game, false)
+        task.wait(0.03)
+        VirtualInput:SendMouseButtonEvent(x, y, 0, false, game, false)
+    end)
+end
+
+local function triggerPrompt(egg)
+    if not eggValid(egg) then return false end
+    local ok, r = pcall(function()
+        local p = egg:FindFirstChildWhichIsA("ProximityPrompt", true)
+        if p then
+            p:InputHoldBegin()
+            task.wait(0.1)
+            p:InputHoldEnd()
+            return true
+        end
+        return false
+    end)
+    return ok and r
+end
+
+local function clickEgg(egg)
+    local pos = getEggPos(egg)
+    if not pos then return false end
+    local vp, on = Camera:WorldToViewportPoint(pos)
+    if not on then return false end
+    for i = 1, CONFIG.clickCount do
+        clickAt(vp.X, vp.Y)
+        task.wait(0.05)
+    end
+    return true
+end
+
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+local function updateRayParams()
+    local char = LocalPlayer.Character
+    rayParams.FilterDescendantsInstances = { char }
+end
+
+local function rayDown(pos, dist)
+    updateRayParams()
+    return workspace:Raycast(pos + Vector3.new(0, 3, 0), Vector3.new(0, -(dist or 100), 0), rayParams)
+end
+
+local function rayDir(origin, dir, dist)
+    updateRayParams()
+    if dir.Magnitude < 0.01 then return nil end
+    return workspace:Raycast(origin, dir.Unit * dist, rayParams)
+end
+
+local function getGround(pos)
+    local g = rayDown(pos, 300)
+    return g and (g.Position + Vector3.new(0, 3, 0)) or nil
+end
+
+local function isPathBlocked(from, to)
+    updateRayParams()
+    local dir = to - from
+    local dist = dir.Magnitude
+    if dist < 0.5 then return false, nil end
+    
+    for h = 0.5, 3.5, 1 do
+        local hit = workspace:Raycast(from + Vector3.new(0, h, 0), dir.Unit * math.min(dist, CONFIG.obstacleCheckAhead), rayParams)
+        if hit then
+            return true, hit.Position
+        end
+    end
+    return false, nil
+end
+
+local function isWaterPart(part)
+    if not part then return false end
+    
+    local name = part.Name:lower()
+    local waterKeywords = {"water", "ocean", "sea", "lake", "river", "pond", "pool", "aqua", "wave"}
+    
+    for _, keyword in ipairs(waterKeywords) do
+        if name:find(keyword) then
+            return true
+        end
+    end
+    
+    local parent = part.Parent
+    if parent then
+        local parentName = parent.Name:lower()
+        for _, keyword in ipairs(waterKeywords) do
+            if parentName:find(keyword) then
+                return true
+            end
+        end
+        
+        if parent.Parent then
+            local grandParentName = parent.Parent.Name:lower()
+            for _, keyword in ipairs(waterKeywords) do
+                if grandParentName:find(keyword) then
+                    return true
+                end
+            end
+        end
+    end
+    
+    if part.Material == Enum.Material.Water then
+        return true
+    end
+    
+    if part.Transparency >= 0.3 and part:IsA("BasePart") then
+        local color = part.Color
+        if color.B > color.R * 1.2 and color.B > color.G then
+            return true
+        end
+    end
+    
+    return false
+end
+
+local function checkWaterAtPosition(position)
+    updateRayParams()
+    
+    local downRay = workspace:Raycast(position + Vector3.new(0, 10, 0), Vector3.new(0, -CONFIG.waterDetectionDepth - 10, 0), rayParams)
+    if downRay and isWaterPart(downRay.Instance) then
+        return true, downRay.Position.Y, downRay.Instance
+    end
+    
+    local offsets = {
+        Vector3.new(2, 0, 0),
+        Vector3.new(-2, 0, 0),
+        Vector3.new(0, 0, 2),
+        Vector3.new(0, 0, -2),
+    }
+    
+    for _, offset in ipairs(offsets) do
+        local checkPos = position + offset
+        local ray = workspace:Raycast(checkPos + Vector3.new(0, 10, 0), Vector3.new(0, -CONFIG.waterDetectionDepth - 10, 0), rayParams)
+        if ray and isWaterPart(ray.Instance) then
+            return true, ray.Position.Y, ray.Instance
+        end
+    end
+    
+    return false, nil, nil
+end
+
+local function checkWaterAhead(position, direction, distance)
+    if direction.Magnitude < 0.1 then return false, nil end
+    
+    local dir = Vector3.new(direction.X, 0, direction.Z).Unit
+    local checkPoints = math.ceil(distance / 3)
+    
+    for i = 1, checkPoints do
+        local checkPos = position + dir * (i * 3)
+        local hasWater, waterY = checkWaterAtPosition(checkPos)
+        if hasWater then
+            return true, waterY
+        end
+    end
+    
+    return false, nil
+end
+
+local Terrain = workspace:WaitForChild("Terrain")
+
+local function positionKey(pos)
+    local x = math.floor(pos.X / CONFIG.coverSegmentSize)
+    local z = math.floor(pos.Z / CONFIG.coverSegmentSize)
+    return x .. "," .. z
+end
+
+local function isAlreadyCovered(position)
+    local key = positionKey(position)
+    return terrainCoverPositions[key] ~= nil
+end
+
+local function coverWaterWithTerrain(position, waterY)
+    if not CONFIG.terrainCoverEnabled then return false end
+    
+    local key = positionKey(position)
+    if terrainCoverPositions[key] then
+        return false
+    end
+    
+    local coverPos = Vector3.new(
+        math.floor(position.X / CONFIG.coverSegmentSize) * CONFIG.coverSegmentSize,
+        waterY + CONFIG.coverHeight / 2,
+        math.floor(position.Z / CONFIG.coverSegmentSize) * CONFIG.coverSegmentSize
+    )
+    
+    local size = Vector3.new(CONFIG.coverSegmentSize, CONFIG.coverHeight, CONFIG.coverSegmentSize)
+    
+    pcall(function()
+        Terrain:FillBlock(
+            CFrame.new(coverPos),
+            size,
+            CONFIG.terrainMaterial
+        )
+    end)
+    
+    terrainCoverPositions[key] = {
+        position = coverPos,
+        time = tick()
+    }
+    
+    return true
+end
+
+local function coverWaterArea(centerPos, radius)
+    if not CONFIG.terrainCoverEnabled then return 0 end
+    
+    local covered = 0
+    local step = CONFIG.coverSegmentSize
+    
+    for x = -radius, radius, step do
+        for z = -radius, radius, step do
+            local checkPos = centerPos + Vector3.new(x, 0, z)
+            local hasWater, waterY = checkWaterAtPosition(checkPos)
+            
+            if hasWater then
+                if coverWaterWithTerrain(checkPos, waterY) then
+                    covered = covered + 1
+                end
+            end
+        end
+    end
+    
+    return covered
+end
+
+local function coverWaterPath(startPos, endPos)
+    if not CONFIG.terrainCoverEnabled then return 0 end
+    
+    local dir = endPos - startPos
+    local dist = dir.Magnitude
+    if dist < 1 then return 0 end
+    
+    dir = Vector3.new(dir.X, 0, dir.Z)
+    if dir.Magnitude < 0.1 then return 0 end
+    dir = dir.Unit
+    
+    local covered = 0
+    local step = CONFIG.coverSegmentSize
+    local steps = math.ceil(dist / step)
+    
+    for i = 0, steps do
+        local checkPos = startPos + dir * (i * step)
+        
+        for offset = -1, 1 do
+            local sideOffset = CFrame.Angles(0, math.rad(90), 0) * CFrame.new(dir * offset * step)
+            local sidePos = checkPos + sideOffset.Position
+            
+            local hasWater, waterY = checkWaterAtPosition(sidePos)
+            if hasWater then
+                if coverWaterWithTerrain(sidePos, waterY) then
+                    covered = covered + 1
+                end
+            end
+        end
+    end
+    
+    return covered
+end
+
+local function scanAndCoverNearbyWater(centerPos)
+    if not CONFIG.terrainCoverEnabled then return 0 end
+    if not CONFIG.autoScanWater then return 0 end
+    
+    local now = tick()
+    if now - lastWaterScan < CONFIG.scanWaterInterval then
+        return 0
+    end
+    lastWaterScan = now
+    
+    return coverWaterArea(centerPos, CONFIG.coverCheckRadius)
+end
+
+local function clearAllTerrainCover()
+    for key, data in pairs(terrainCoverPositions) do
+        pcall(function()
+            local size = Vector3.new(CONFIG.coverSegmentSize, CONFIG.coverHeight + 2, CONFIG.coverSegmentSize)
+            Terrain:FillBlock(
+                CFrame.new(data.position),
+                size,
+                Enum.Material.Air
+            )
+        end)
+    end
+    terrainCoverPositions = {}
+end
+
+local function getTerrainCoverCount()
+    local count = 0
+    for _ in pairs(terrainCoverPositions) do
+        count = count + 1
+    end
+    return count
+end
+
+local function addBlockedZone(pos, moveDir)
+    local now = tick()
+    
+    for i, zone in ipairs(blockedZones) do
+        if (zone.pos - pos).Magnitude < CONFIG.blockedZoneRadius then
+            zone.hits = zone.hits + 1
+            zone.time = now
+            return
+        end
+    end
+    
+    table.insert(blockedZones, {
+        pos = pos,
+        dir = moveDir,
+        time = now,
+        hits = 1
+    })
+    
+    if #blockedZones > CONFIG.maxBlockedZones then
+        table.remove(blockedZones, 1)
+    end
+end
+
+local function isInBlockedZone(pos)
+    local now = tick()
+    for i = #blockedZones, 1, -1 do
+        local zone = blockedZones[i]
+        if now - zone.time > CONFIG.obstacleMemoryTime then
+            table.remove(blockedZones, i)
+        elseif (pos - zone.pos).Magnitude < CONFIG.blockedZoneRadius * (1 + zone.hits * 0.2) then
+            return true
+        end
+    end
+    return false
+end
+
+local function clearOldZones()
+    local now = tick()
+    for i = #blockedZones, 1, -1 do
+        if now - blockedZones[i].time > CONFIG.obstacleMemoryTime then
+            table.remove(blockedZones, i)
+        end
+    end
+end
+
+local function addFailedPath(startPos, endPos)
+    local key = string.format("%.0f,%.0f,%.0f-%.0f,%.0f,%.0f", 
+        startPos.X, startPos.Y, startPos.Z, 
+        endPos.X, endPos.Y, endPos.Z)
+    failedPaths[key] = tick()
+end
+
+local function clearPathVis()
+    for _, p in ipairs(currentPathParts) do
+        pcall(function() p:Destroy() end)
+    end
+    currentPathParts = {}
+end
+
+local function visualizePath(wps, currentIdx)
+    if not CONFIG.showPathVisuals or not wps then return end
+    clearPathVis()
+    
+    local f = Instance.new("Folder")
+    f.Name = "PathVis"
+    f.Parent = workspace
+    table.insert(currentPathParts, f)
+    
+    for i, wp in ipairs(wps) do
+        local m = Instance.new("Part")
+        m.Size = Vector3.new(0.5, 0.5, 0.5)
+        m.Shape = Enum.PartType.Ball
+        
+        if i < currentIdx then
+            m.BrickColor = BrickColor.new("Medium stone grey")
+            m.Transparency = 0.7
+        elseif i == currentIdx then
+            m.BrickColor = BrickColor.new("Bright blue")
+            m.Size = Vector3.new(0.8, 0.8, 0.8)
+        else
+            if wp.Action == Enum.PathWaypointAction.Jump then
+                m.BrickColor = BrickColor.new("Bright yellow")
+            else
+                m.BrickColor = BrickColor.new("Lime green")
+            end
+        end
+        
+        m.Material = Enum.Material.Neon
+        m.Anchored = true
+        m.CanCollide = false
+        m.Position = wp.Position
+        m.Parent = f
+        table.insert(currentPathParts, m)
+    end
+    
+    for _, zone in ipairs(blockedZones) do
+        local b = Instance.new("Part")
+        b.Size = Vector3.new(CONFIG.blockedZoneRadius * 2, 0.3, CONFIG.blockedZoneRadius * 2)
+        b.Shape = Enum.PartType.Cylinder
+        b.BrickColor = BrickColor.new("Bright red")
+        b.Material = Enum.Material.Neon
+        b.Transparency = 0.8
+        b.Anchored = true
+        b.CanCollide = false
+        b.CFrame = CFrame.new(zone.pos) * CFrame.Angles(0, 0, math.rad(90))
+        b.Parent = f
+        table.insert(currentPathParts, b)
+    end
+end
+
+local function scanLadders(center)
+    if not CONFIG.ladderEnabled then return {} end
+    if tick() - lastLadderScan < 5 and #cachedLadders > 0 then
+        return cachedLadders
+    end
+    lastLadderScan = tick()
+    
+    local ladders = {}
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj:IsA("TrussPart") then
+            local dist = (obj.Position - center).Magnitude
+            if dist <= CONFIG.ladderDetectionRadius then
+                local b = obj.Position.Y - obj.Size.Y / 2
+                local t = obj.Position.Y + obj.Size.Y / 2
+                if t - b >= 5 then
+                    table.insert(ladders, {
+                        part = obj,
+                        pos = obj.Position,
+                        bottom = Vector3.new(obj.Position.X, b + 3, obj.Position.Z),
+                        top = Vector3.new(obj.Position.X, t + 3, obj.Position.Z),
+                        height = t - b,
+                        minY = b,
+                        maxY = t,
+                    })
+                end
+            end
+        end
+    end
+    cachedLadders = ladders
+    return ladders
+end
+
+local function getLadderAtPosition(position)
+    if not CONFIG.ladderEnabled then return nil end
+    
+    for _, ladder in ipairs(cachedLadders) do
+        local horizontalDist = math.sqrt((position.X - ladder.pos.X)^2 + (position.Z - ladder.pos.Z)^2)
+        local verticalInRange = position.Y >= ladder.minY - 2 and position.Y <= ladder.maxY + 2
+        
+        if horizontalDist <= ladder.part.Size.X + 2 and verticalInRange then
+            return ladder
+        end
+    end
+    return nil
+end
+
+local function climbLadder(hum, root, ladder, goUp)
+    if not hum or not root then return false end
+    
+    isClimbing = true
+    currentLadder = ladder
+    
+    local target = goUp and ladder.top or ladder.bottom
+    local entry = goUp and ladder.bottom or ladder.top
+    
+    hum:MoveTo(entry)
+    local entryTimeout = tick() + 6
+    while tick() < entryTimeout and isWalking do
+        if not root.Parent then
+            isClimbing = false
+            currentLadder = nil
+            return false
+        end
+        if (root.Position - entry).Magnitude < 5 then
+            break
+        end
+        task.wait(0.1)
+    end
+    
+    hum:MoveTo(ladder.pos)
+    task.wait(0.25)
+    
+    hum:ChangeState(Enum.HumanoidStateType.Jumping)
+    task.wait(0.2)
+    hum:MoveTo(target)
+    
+    local timeout = tick() + CONFIG.ladderClimbTimeout
+    local lastY = root.Position.Y
+    local stuckT = 0
+    
+    while tick() < timeout and isWalking do
+        if not root.Parent then break end
+        local cy = root.Position.Y
+        
+        if goUp and cy >= target.Y - 4 then break end
+        if not goUp and cy <= target.Y + 4 then break end
+        
+        if math.abs(cy - lastY) < 0.15 then
+            stuckT = stuckT + 0.15
+            if stuckT > 1 then
+                hum:ChangeState(Enum.HumanoidStateType.Jumping)
+                stuckT = 0
+            end
+        else
+            stuckT = 0
+        end
+        lastY = cy
+        
+        hum:MoveTo(target)
+        task.wait(0.15)
+    end
+    
+    local exitDir = Vector3.new(1, 0, 0)
+    hum:MoveTo(root.Position + exitDir * 5)
+    task.wait(0.3)
+    hum:ChangeState(Enum.HumanoidStateType.Jumping)
+    task.wait(0.3)
+    
+    isClimbing = false
+    currentLadder = nil
+    
+    return goUp and root.Position.Y >= target.Y - 6 or root.Position.Y <= target.Y + 6
+end
+
+local pathStrategies = {
+    { AgentRadius = 2, AgentHeight = 5, AgentCanJump = true, AgentCanClimb = true, AgentMaxSlope = 45, WaypointSpacing = 4 },
+    { AgentRadius = 1.5, AgentHeight = 4, AgentCanJump = true, AgentCanClimb = true, AgentMaxSlope = 50, WaypointSpacing = 3 },
+    { AgentRadius = 1, AgentHeight = 3, AgentCanJump = true, AgentCanClimb = true, AgentMaxSlope = 55, WaypointSpacing = 2 },
+    { AgentRadius = 0.5, AgentHeight = 2, AgentCanJump = true, AgentMaxSlope = 65, WaypointSpacing = 2 },
+    { AgentRadius = 0.3, AgentHeight = 1.5, AgentCanJump = true, AgentMaxSlope = 75, WaypointSpacing = 1 },
+}
+
+local function computePath(startPos, endPos)
+    for idx, params in ipairs(pathStrategies) do
+        local path = PathfindingService:CreatePath(params)
+        local ok = pcall(function()
+            path:ComputeAsync(startPos, endPos)
+        end)
+        
+        if ok and path.Status == Enum.PathStatus.Success then
+            local wps = path:GetWaypoints()
+            
+            local filtered = {}
+            for i, wp in ipairs(wps) do
+                if not isInBlockedZone(wp.Position) then
+                    table.insert(filtered, wp)
+                end
+            end
+            
+            if #filtered >= 2 then
+                return filtered
+            elseif #wps >= 2 then
+                return wps
+            end
+        end
+    end
+    
+    return nil
+end
+
+local function calculatePath(startPos, endPos)
+    local covered = coverWaterPath(startPos, endPos)
+    
+    if covered > 0 then
+        task.wait(0.15)
+    end
+    
+    scanLadders(startPos)
+    
+    local wps = computePath(startPos, endPos)
+    if wps and #wps > 0 then
+        currentPath = wps
+        currentWaypointIndex = 1
+        visualizePath(wps, 1)
+        return true
+    end
+    return false
+end
+
+local function getBackupDirection(root, failedDir)
+    local backward = -failedDir
+    if backward.Magnitude < 0.1 then
+        backward = -root.CFrame.LookVector
+    end
+    backward = Vector3.new(backward.X, 0, backward.Z).Unit
+    
+    local angles = { 0, 45, -45, 90, -90, 135, -135, 180 }
+    
+    for _, angle in ipairs(angles) do
+        local dirKey = string.format("%.0f", angle)
+        if triedDirections[dirKey] and tick() - triedDirections[dirKey] < 5 then
+            continue
+        end
+        
+        local rot = CFrame.Angles(0, math.rad(angle), 0)
+        local testDir = (rot * CFrame.new(backward)).Position
+        
+        local hit = rayDir(root.Position + Vector3.new(0, 1, 0), testDir, CONFIG.backupDistance)
+        if not hit then
+            local targetPos = root.Position + testDir * CONFIG.backupDistance
+            local ground = getGround(targetPos)
+            
+            if ground and not isInBlockedZone(ground) then
+                triedDirections[dirKey] = tick()
+                return testDir, ground
+            end
+        end
+    end
+    
+    return nil, nil
+end
+
+local function performBackup(hum, root, failedDirection)
+    if isBackingUp or isClimbing then return false end
+    isBackingUp = true
+    
+    local backupDir, backupTarget = getBackupDirection(root, failedDirection)
+    
+    if not backupTarget then
+        hum:ChangeState(Enum.HumanoidStateType.Jumping)
+        task.wait(0.5)
+        isBackingUp = false
+        return false
+    end
+    
+    hum:MoveTo(backupTarget)
+    
+    local startTime = tick()
+    local startPos = root.Position
+    
+    while tick() - startTime < CONFIG.backupTimeout do
+        if not root.Parent then break end
+        
+        local dist = (root.Position - backupTarget).Magnitude
+        if dist < 3 then
+            break
+        end
+        
+        if (root.Position - startPos).Magnitude < 0.5 and tick() - startTime > 0.5 then
+            hum:ChangeState(Enum.HumanoidStateType.Jumping)
+            task.wait(0.3)
+        end
+        
+        task.wait(0.1)
+    end
+    
+    isBackingUp = false
+    return true
+end
+
+local function performMomentumJump(hum, root, targetDir)
+    local backDir = -targetDir
+    if backDir.Magnitude < 0.1 then
+        backDir = -root.CFrame.LookVector
+    end
+    backDir = Vector3.new(backDir.X, 0, backDir.Z).Unit
+    
+    local backPos = root.Position + backDir * CONFIG.momentumJumpDistance
+    local ground = getGround(backPos)
+    
+    if ground then
+        hum:MoveTo(ground)
+        task.wait(0.4)
+    end
+    
+    local forwardPos = root.Position + targetDir.Unit * (CONFIG.momentumJumpDistance * 2)
+    hum:MoveTo(forwardPos)
+    task.wait(0.2)
+    hum:ChangeState(Enum.HumanoidStateType.Jumping)
+    task.wait(0.5)
+end
+
+local function needsRecalculation(root, targetPos)
+    if isClimbing then return false, nil end
+    
+    if not currentPath or #currentPath == 0 then
+        return true, "no_path"
+    end
+    
+    if currentWaypointIndex > #currentPath then
+        return true, "completed"
+    end
+    
+    local now = tick()
+    
+    if now - lastRecalcTime < CONFIG.minRecalcInterval then
+        return false, nil
+    end
+    
+    if lastPosition then
+        local moved = (root.Position - lastPosition).Magnitude
+        
+        if moved < CONFIG.stuckThreshold then
+            if not stuckStartTime then
+                stuckStartTime = now
+            else
+                local stuckDuration = now - stuckStartTime
+                
+                if stuckDuration > CONFIG.stuckTimeBeforeBackup then
+                    return true, "stuck_long"
+                elseif stuckDuration > CONFIG.stuckTimeBeforeRecalc then
+                    return true, "stuck"
+                end
+            end
+        else
+            stuckStartTime = nil
+            consecutiveStucks = 0
+            lastMoveTime = now
+        end
+    end
+    
+    local wp = currentPath[currentWaypointIndex]
+    if wp then
+        local blocked, hitPos = isPathBlocked(root.Position, wp.Position)
+        if blocked then
+            return true, "obstacle"
+        end
+        
+        local hasWater, waterY = checkWaterAtPosition(wp.Position)
+        if hasWater then
+            coverWaterWithTerrain(wp.Position, waterY)
+            return true, "water_covered"
+        end
+    end
+    
+    if wp and isInBlockedZone(wp.Position) then
+        return true, "blocked_zone"
+    end
+    
+    if now - lastRecalcTime > CONFIG.maxRecalcInterval then
+        return true, "periodic"
+    end
+    
+    return false, nil
+end
+
+local function findAlternativeTarget(root, originalTarget, avoidDirection)
+    local angles = { 30, -30, 60, -60, 90, -90, 120, -120, 150, -150 }
+    local baseDir = (originalTarget - root.Position)
+    baseDir = Vector3.new(baseDir.X, 0, baseDir.Z).Unit
+    
+    for _, angle in ipairs(angles) do
+        local rot = CFrame.Angles(0, math.rad(angle), 0)
+        local altDir = (rot * CFrame.new(baseDir * 20)).Position
+        local altTarget = root.Position + altDir
+        
+        local ground = getGround(altTarget)
+        if ground and not isInBlockedZone(ground) then
+            local testPath = computePath(root.Position, ground)
+            if testPath and #testPath > 0 then
+                return ground, testPath
+            end
+        end
+    end
+    
+    return nil, nil
+end
+
+local function doRecalculation(root, targetPos, reason)
+    local now = tick()
+    lastRecalcTime = now
+    totalRecalcs = totalRecalcs + 1
+    
+    local moveDir = nil
+    if currentPath and currentWaypointIndex <= #currentPath then
+        moveDir = (currentPath[currentWaypointIndex].Position - root.Position)
+    end
+    
+    if reason == "stuck" or reason == "stuck_long" or reason == "obstacle" then
+        addBlockedZone(root.Position, moveDir)
+        consecutiveStucks = consecutiveStucks + 1
+        
+        if lastStuckPosition and (root.Position - lastStuckPosition).Magnitude < 3 then
+            consecutiveStucks = consecutiveStucks + 1
+        end
+        lastStuckPosition = root.Position
+        
+        if consecutiveStucks >= CONFIG.maxConsecutiveStucks then
+            addFailedPath(root.Position, targetPos)
+        end
+    end
+    
+    coverWaterPath(root.Position, targetPos)
+    task.wait(0.1)
+    
+    local success = calculatePath(root.Position, targetPos)
+    
+    if not success then
+        local altTarget, altPath = findAlternativeTarget(root, targetPos, moveDir)
+        if altTarget and altPath then
+            currentPath = altPath
+            currentWaypointIndex = 1
+            visualizePath(altPath, 1)
+            success = true
+        end
+    end
+    
+    if not success then
+        local offsets = {
+            Vector3.new(5, 0, 0),
+            Vector3.new(-5, 0, 0),
+            Vector3.new(0, 0, 5),
+            Vector3.new(0, 0, -5),
+            Vector3.new(5, 0, 5),
+            Vector3.new(-5, 0, -5),
+        }
+        
+        for _, offset in ipairs(offsets) do
+            local testPos = root.Position + offset
+            local ground = getGround(testPos)
+            if ground and not isInBlockedZone(ground) then
+                success = calculatePath(ground, targetPos)
+                if success then
+                    break
+                end
+            end
+        end
+    end
+    
+    return success
+end
+
+local function smartJump(hum, root)
+    if isClimbing then return end
+    
+    if not hum or not root then return end
+    local state = hum:GetState()
+    if state ~= Enum.HumanoidStateType.Freefall and state ~= Enum.HumanoidStateType.Jumping then
+        hum:ChangeState(Enum.HumanoidStateType.Jumping)
+    end
+end
+
+local function shouldJump(root, target)
+    if isClimbing then return false end
+    
+    if not root then return false end
+    local dir = target - root.Position
+    dir = Vector3.new(dir.X, 0, dir.Z)
+    if dir.Magnitude < 0.1 then return false end
+    dir = dir.Unit
+    
+    local hit1 = rayDir(root.Position + Vector3.new(0, 0.5, 0), dir, 3)
+    local hit2 = rayDir(root.Position + Vector3.new(0, 1.5, 0), dir, 3)
+    
+    return hit1 ~= nil or hit2 ~= nil
+end
+
+local function walkToEgg(egg)
+    if not eggValid(egg) then return false, "invalid" end
+    
+    local char = LocalPlayer.Character
+    if not char then return false, "no_char" end
+    local hum = char:FindFirstChild("Humanoid")
+    local root = char:FindFirstChild("HumanoidRootPart")
+    if not hum or not root then return false, "no_hum" end
+    
+    local eggPos = getEggPos(egg)
+    if not eggPos then return false, "no_pos" end
+    
+    currentPath = nil
+    currentWaypointIndex = 1
+    lastPosition = root.Position
+    lastMoveTime = tick()
+    lastRecalcTime = 0
+    stuckStartTime = nil
+    totalRecalcs = 0
+    consecutiveStucks = 0
+    lastStuckPosition = nil
+    triedDirections = {}
+    currentLadder = nil
+    
+    local startTime = tick()
+    local myVer = characterVersion
+    
+    coverWaterPath(root.Position, eggPos)
+    
+    if not calculatePath(root.Position, eggPos) then
+        return false, "no_path"
+    end
+    
+    local lastWaterCheck = 0
+    
+    while isWalking and root.Parent and characterVersion == myVer do
+        if not eggValid(egg) then
+            return false, "egg_gone"
+        end
+        
+        if tick() - startTime > CONFIG.maxPathTime then
+            return false, "timeout"
+        end
+        
+        eggPos = getEggPos(egg)
+        if not eggPos then
+            return false, "no_pos"
+        end
+        
+        if tick() - lastWaterCheck > CONFIG.scanWaterInterval then
+            scanAndCoverNearbyWater(root.Position)
+            lastWaterCheck = tick()
+        end
+        
+        local distToEgg = (root.Position - eggPos).Magnitude
+        if distToEgg <= 8 then
+            hum:MoveTo(eggPos)
+            task.wait(0.2)
+            return true, "reached"
+        end
+        
+        local needRecalc, reason = needsRecalculation(root, eggPos)
+        if needRecalc then
+            local moveDir = Vector3.new(0, 0, 1)
+            if currentPath and currentWaypointIndex <= #currentPath then
+                moveDir = (currentPath[currentWaypointIndex].Position - root.Position)
+            end
+            
+            if reason == "stuck_long" then
+                performBackup(hum, root, moveDir)
+                
+                if shouldJump(root, eggPos) then
+                    performMomentumJump(hum, root, (eggPos - root.Position))
+                end
+            elseif reason == "stuck" or reason == "obstacle" then
+                if shouldJump(root, eggPos) then
+                    smartJump(hum, root)
+                    task.wait(0.3)
+                end
+                
+                if consecutiveStucks >= 2 then
+                    performBackup(hum, root, moveDir)
+                end
+            end
+            
+            local success = doRecalculation(root, eggPos, reason)
+            if not success then
+                local dir = (eggPos - root.Position)
+                if dir.Magnitude > 0.1 then
+                    local testPos = root.Position + dir.Unit * 10
+                    local ground = getGround(testPos)
+                    if ground then
+                        hum:MoveTo(ground)
+                        task.wait(0.5)
+                    end
+                end
+            end
+        end
+        
+        if currentPath and currentWaypointIndex <= #currentPath then
+            local wp = currentPath[currentWaypointIndex]
+            local distToWp = (root.Position - wp.Position).Magnitude
+            
+            local ladder = getLadderAtPosition(wp.Position)
+            if ladder and not isClimbing then
+                local shouldGoUp = wp.Position.Y > root.Position.Y + 2
+                local climbSuccess = climbLadder(hum, root, ladder, shouldGoUp)
+                
+                if climbSuccess then
+                    currentWaypointIndex = currentWaypointIndex + 1
+                    stuckStartTime = nil
+                    consecutiveStucks = 0
+                    visualizePath(currentPath, currentWaypointIndex)
+                else
+                    currentWaypointIndex = currentWaypointIndex + 1
+                end
+            elseif not isClimbing then
+                hum:MoveTo(wp.Position)
+                
+                if wp.Action == Enum.PathWaypointAction.Jump or shouldJump(root, wp.Position) then
+                    smartJump(hum, root)
+                end
+                
+                if distToWp <= CONFIG.waypointReachDist then
+                    currentWaypointIndex = currentWaypointIndex + 1
+                    stuckStartTime = nil
+                    consecutiveStucks = 0
+                    visualizePath(currentPath, currentWaypointIndex)
+                end
+            end
+        end
+        
+        lastPosition = root.Position
+        
+        task.wait(0.05)
+    end
+    
+    return false, "interrupted"
+end
+
+local function collectEgg(egg)
+    if not eggValid(egg) or isSkipped(egg) or isWalking then
+        return false
+    end
+    
+    local char = LocalPlayer.Character
+    if not char then return false end
+    local hum = char:FindFirstChild("Humanoid")
+    local root = char:FindFirstChild("HumanoidRootPart")
+    if not hum or not root then return false end
+    
+    isWalking = true
+    currentTargetEgg = egg
+    
+    local myVer = characterVersion
+    local reached, reason = walkToEgg(egg)
+    
+    if reached and eggValid(egg) then
+        triggerPrompt(egg)
+        clickEgg(egg)
+        task.wait(0.2)
+    end
+    
+    pcall(function()
+        hum:MoveTo(root.Position)
+    end)
+    
+    isWalking = false
+    clearPathVis()
+    currentTargetEgg = nil
+    currentPath = nil
+    currentLadder = nil
+    
+    if not reached then
+        if addAttempt(egg) then
+            markSkipped(egg, reason)
+        end
+    end
+    
+    return reached
+end
+
+local function createTracer(egg)
+    if tracers[egg] then return end
+    local t = {
+        line = Drawing.new("Line"),
+        text = Drawing.new("Text"),
+        glow = Drawing.new("Circle"),
+    }
+    t.line.Visible = false
+    t.line.Thickness = CONFIG.tracerThickness
+    t.text.Visible = false
+    t.text.Size = 14
+    t.text.Center = true
+    t.text.Outline = true
+    t.glow.Visible = false
+    t.glow.Filled = true
+    t.glow.Transparency = 0.5
+    t.glow.Radius = 5
+    tracers[egg] = t
+end
+
+local function scanEggs()
+    local found = {}
+    for _, p in ipairs(workspace:GetChildren()) do
+        if p:IsA("BasePart") and p.Name:sub(1, 9) == "point_egg" then
+            found[p] = true
+            if not tracers[p] then
+                createTracer(p)
+            end
+        end
+    end
+    for egg, t in pairs(tracers) do
+        if not found[egg] then
+            t.line:Remove()
+            t.text:Remove()
+            t.glow:Remove()
+            tracers[egg] = nil
+            skippedEggs[egg] = nil
+            eggAttempts[egg] = nil
+        end
+    end
+end
+
+local function getClosestEgg(rootPos)
+    local best = nil
+    local bestScore = math.huge
+    
+    for egg in pairs(tracers) do
+        if not eggValid(egg) or isSkipped(egg) then
+            continue
+        end
+        
+        local pos = getEggPos(egg)
+        if not pos then continue end
+        
+        local dist = (rootPos - pos).Magnitude
+        local heightDiff = math.abs(pos.Y - rootPos.Y)
+        local attempts = eggAttempts[egg] or 0
+        
+        local score = dist + heightDiff * 0.3 + attempts * 25
+        
+        if score < bestScore then
+            bestScore = score
+            best = egg
+        end
+    end
+    return best
+end
+
+local function getTracerStart()
+    if CONFIG.tracerMode == "corner" then
+        return Vector2.new(10, 10)
+    elseif CONFIG.tracerMode == "screen" then
+        return Vector2.new(Camera.ViewportSize.X / 2, 0)
+    else
+        return Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
+    end
+end
+
+local function getColor(dist, height)
+    local d = dist + math.abs(height) * 1.5
+    if d < 30 then
+        return Color3.fromRGB(0, 255, 100)
+    elseif d < 80 then
+        return Color3.fromRGB(100, 255, 0)
+    elseif d < 150 then
+        return Color3.fromRGB(255, 255, 0)
+    elseif d < 250 then
+        return Color3.fromRGB(255, 150, 0)
+    else
+        return Color3.fromRGB(255, 80, 50)
+    end
+end
+
+local function updateTracers()
+    local char = LocalPlayer.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    
+    if not root then
+        for _, t in pairs(tracers) do
+            t.line.Visible = false
+            t.text.Visible = false
+            t.glow.Visible = false
+        end
+        return
+    end
+    
+    local rootPos = root.Position
+    local start = getTracerStart()
+    
+    for egg, t in pairs(tracers) do
+        local pos = getEggPos(egg)
+        if not pos then
+            t.line.Visible = false
+            t.text.Visible = false
+            t.glow.Visible = false
+            continue
+        end
+        
+        local vp, on = Camera:WorldToViewportPoint(pos)
+        local dist = (rootPos - pos).Magnitude
+        local height = pos.Y - rootPos.Y
+        
+        if CONFIG.enabled and on and dist <= CONFIG.maxDistance then
+            local skipped = isSkipped(egg)
+            local col = skipped and Color3.fromRGB(80, 80, 80) or getColor(dist, height)
+            local sp = Vector2.new(vp.X, vp.Y)
+            
+            t.line.Visible = true
+            t.line.Color = col
+            t.line.From = start
+            t.line.To = sp
+            
+            if CONFIG.showDistance then
+                t.text.Visible = true
+                t.text.Color = col
+                t.text.Position = sp + Vector2.new(12, -8)
+                
+                local att = eggAttempts[egg] or 0
+                if skipped then
+                    t.text.Content = "SKIP"
+                else
+                    t.text.Content = string.format("%.0fm", dist)
+                    if att > 0 then
+                        t.text.Content = t.text.Content .. " [" .. att .. "]"
+                    end
+                end
+            else
+                t.text.Visible = false
+            end
+            
+            if CONFIG.useGlow and not skipped then
+                t.glow.Visible = true
+                t.glow.Color = col
+                t.glow.Position = sp
+            else
+                t.glow.Visible = false
+            end
+        else
+            t.line.Visible = false
+            t.text.Visible = false
+            t.glow.Visible = false
+        end
+    end
+end
+
+local function resetState()
+    isWalking = false
+    isClimbing = false
+    isBackingUp = false
+    currentTargetEgg = nil
+    currentPath = nil
+    currentWaypointIndex = 1
+    currentLadder = nil
+    stuckStartTime = nil
+    consecutiveStucks = 0
+    lastStuckPosition = nil
+    triedDirections = {}
+    clearPathVis()
+end
+
+local function onCharAdded(char)
+    characterVersion = characterVersion + 1
+    isRespawning = true
+    resetState()
+    blockedZones = {}
+    failedPaths = {}
+    
+    local hum = char:WaitForChild("Humanoid", 10)
+    if hum then
+        if charDiedConn then
+            pcall(function() charDiedConn:Disconnect() end)
+        end
+        charDiedConn = hum.Died:Connect(resetState)
+    end
+    
+    task.wait(CONFIG.respawnRecoveryTime)
+    isRespawning = false
+    
+    if isCollecting then
+        scanEggs()
+        local root = char:WaitForChild("HumanoidRootPart", 5)
+        if root then
+            scanLadders(root.Position)
+            scanAndCoverNearbyWater(root.Position)
+        end
+        Luna:Notification({
+            Title = "Veltrix",
+            Content = "Respawned! Resuming collection...",
+            Icon = "check_circle",
+            ImageSource = "Material"
+        })
+    end
+end
+
+local function setupCharConn()
+    if charConn then
+        pcall(function() charConn:Disconnect() end)
+    end
+    charConn = LocalPlayer.CharacterAdded:Connect(onCharAdded)
+    if LocalPlayer.Character then
+        task.spawn(function()
+            onCharAdded(LocalPlayer.Character)
+        end)
+    end
+end
+
+setupCharConn()
+
+local function collectLoop()
+    while isCollecting do
+        local ok = pcall(function()
+            if isRespawning then
+                task.wait(0.5)
+                return
+            end
+            
+            local char = LocalPlayer.Character
+            if not char then
+                task.wait(1)
+                return
+            end
+            
+            local hum = char:FindFirstChild("Humanoid")
+            local root = char:FindFirstChild("HumanoidRootPart")
+            if not hum or not root or hum.Health <= 0 then
+                task.wait(1)
+                return
+            end
+            
+            scanEggs()
+            clearOldZones()
+            
+            scanAndCoverNearbyWater(root.Position)
+            
+            local now = tick()
+            for egg, data in pairs(skippedEggs) do
+                if now - data.time > CONFIG.skipDuration then
+                    skippedEggs[egg] = nil
+                    eggAttempts[egg] = nil
+                end
+            end
+            
+            for key, timestamp in pairs(failedPaths) do
+                if now - timestamp > CONFIG.failedPathMemoryTime then
+                    failedPaths[key] = nil
+                end
+            end
+            
+            if not isWalking then
+                local egg = getClosestEgg(root.Position)
+                if egg then
+                    collectEgg(egg)
+                elseif CONFIG.continuousMovement then
+                    local angle = math.random() * math.pi * 2
+                    local dist = math.random(10, 30)
+                    local targetPos = root.Position + Vector3.new(math.cos(angle) * dist, 0, math.sin(angle) * dist)
+                    local ground = getGround(targetPos)
+                    if ground then
+                        hum:MoveTo(ground)
+                    end
+                    task.wait(0.5)
+                else
+                    task.wait(0.5)
+                end
+            else
+                if currentTargetEgg and not eggValid(currentTargetEgg) then
+                    resetState()
+                    hum:MoveTo(root.Position)
+                end
+                task.wait(0.1)
+            end
+        end)
+        
+        if not ok then
+            task.wait(1)
+        end
+    end
+end
+
+local function startCollect()
+    if isCollecting then return end
+    isCollecting = true
+    skippedEggs = {}
+    eggAttempts = {}
+    blockedZones = {}
+    failedPaths = {}
+    totalRecalcs = 0
+    
+    task.spawn(collectLoop)
+    
+    Luna:Notification({
+        Title = "Veltrix",
+        Content = "Started! Ladder & terrain systems active.",
+        Icon = "play_circle",
+        ImageSource = "Material"
+    })
+end
+
+local function stopCollect()
+    isCollecting = false
+    resetState()
+    Luna:Notification({
+        Title = "Veltrix",
+        Content = "Stopped!",
+        Icon = "stop_circle",
+        ImageSource = "Material"
+    })
+end
+
+local MainTab = Window:CreateTab({
+	Name = "Main",
+	Icon = "settings_remote",
+	ImageSource = "Material"
+})
+
+MainTab:CreateSection("Collector")
+
+MainTab:CreateToggle({
+	Name = "Auto Collect",
+	CurrentValue = false,
+	Callback = function(Value)
+		if Value then
+			startCollect()
+		else
+			stopCollect()
+		end
+	end
+}, "AutoCollect")
+
+MainTab:CreateToggle({
+	Name = "Show Tracers",
+	CurrentValue = CONFIG.enabled,
+	Callback = function(Value)
+		CONFIG.enabled = Value
+	end
+}, "ShowTracers")
+
+MainTab:CreateToggle({
+	Name = "Show Path Visualization",
+	CurrentValue = CONFIG.showPathVisuals,
+	Callback = function(Value)
+		CONFIG.showPathVisuals = Value
+		if not Value then
+			clearPathVis()
+		end
+	end
+}, "ShowPath")
+
+MainTab:CreateToggle({
+	Name = "Terrain Water Cover",
+	CurrentValue = CONFIG.terrainCoverEnabled,
+	Callback = function(Value)
+		CONFIG.terrainCoverEnabled = Value
+	end
+}, "TerrainCover")
+
+MainTab:CreateToggle({
+	Name = "Ladder Climbing",
+	CurrentValue = CONFIG.ladderEnabled,
+	Callback = function(Value)
+		CONFIG.ladderEnabled = Value
+	end
+}, "LadderClimbing")
+
+MainTab:CreateToggle({
+	Name = "Anti AFK",
+	CurrentValue = CONFIG.antiAfk,
+	Callback = function(Value)
+		CONFIG.antiAfk = Value
+		if Value then
+			startAntiAfk()
+		else
+			stopAntiAfk()
+		end
+	end
+}, "AntiAFK")
+
+MainTab:CreateSection("Actions")
+
+MainTab:CreateButton({
+	Name = "Stop Movement",
+	Callback = function()
+		resetState()
+		local c = LocalPlayer.Character
+		if c and c:FindFirstChild("Humanoid") and c:FindFirstChild("HumanoidRootPart") then
+			c.Humanoid:MoveTo(c.HumanoidRootPart.Position)
+		end
+	end
+})
+
+MainTab:CreateButton({
+	Name = "Scan & Cover Nearby Water",
+	Callback = function()
+		local char = LocalPlayer.Character
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		if root then
+			lastWaterScan = 0
+			local covered = coverWaterArea(root.Position, CONFIG.coverCheckRadius)
+			Luna:Notification({
+				Title = "Veltrix",
+				Content = "Covered " .. covered .. " water segments!",
+				Icon = "water_drop",
+				ImageSource = "Material"
+			})
+		end
+	end
+})
+
+MainTab:CreateButton({
+	Name = "Clear All Terrain Cover",
+	Callback = function()
+		clearAllTerrainCover()
+		Luna:Notification({
+			Title = "Veltrix",
+			Content = "All terrain cover removed!",
+			Icon = "clear",
+			ImageSource = "Material"
+		})
+	end
+})
+
+MainTab:CreateButton({
+	Name = "Clear Blocked Zones",
+	Callback = function()
+		blockedZones = {}
+		failedPaths = {}
+		triedDirections = {}
+		clearPathVis()
+		Luna:Notification({
+			Title = "Veltrix",
+			Content = "All blocked zones cleared!",
+			Icon = "clear",
+			ImageSource = "Material"
+		})
+	end
+})
+
+MainTab:CreateButton({
+	Name = "Unskip All Eggs",
+	Callback = function()
+		skippedEggs = {}
+		eggAttempts = {}
+		Luna:Notification({
+			Title = "Veltrix",
+			Content = "All eggs unskipped!",
+			Icon = "refresh",
+			ImageSource = "Material"
+		})
+	end
+})
+
+MainTab:CreateButton({
+	Name = "Force Recalculate",
+	Callback = function()
+		if isWalking and currentTargetEgg then
+			local char = LocalPlayer.Character
+			local root = char and char:FindFirstChild("HumanoidRootPart")
+			local eggPos = getEggPos(currentTargetEgg)
+			if root and eggPos then
+				lastRecalcTime = 0
+				consecutiveStucks = 0
+				doRecalculation(root, eggPos, "manual")
+				Luna:Notification({
+					Title = "Veltrix",
+					Content = "Path recalculated!",
+					Icon = "route",
+					ImageSource = "Material"
+				})
+			end
+		else
+			Luna:Notification({
+				Title = "Veltrix",
+				Content = "Not currently walking to an egg",
+				Icon = "info",
+				ImageSource = "Material"
+			})
+		end
+	end
+})
+
+workspace.ChildAdded:Connect(function(c)
+    if c:IsA("BasePart") and c.Name:sub(1, 9) == "point_egg" then
+        task.wait(0.1)
+        createTracer(c)
+    end
+end)
+
+RunService.Heartbeat:Connect(function(dt)
+    time = time + dt
+    scanCooldown = scanCooldown + dt
+    
+    if scanCooldown >= CONFIG.scanInterval then
+        scanCooldown = 0
+        scanEggs()
+    end
+    
+    updateTracers()
+end)
+
+local function cleanup()
+    isCollecting = false
+    resetState()
+    stopAntiAfk()
+    
+    if charConn then
+        pcall(function() charConn:Disconnect() end)
+    end
+    if charDiedConn then
+        pcall(function() charDiedConn:Disconnect() end)
+    end
+    
+    for _, t in pairs(tracers) do
+        pcall(function()
+            t.line:Remove()
+            t.text:Remove()
+            t.glow:Remove()
+        end)
+    end
+    
+    clearAllTerrainCover()
+    clearPathVis()
+end
+
+game:BindToClose(cleanup)
+LocalPlayer.CharacterRemoving:Connect(resetState)
+
+Luna:Notification({
+    Title = "Veltrix",
+    Content = "Access Granted!",
+    Icon = "check_circle",
+    ImageSource = "Material"
+})
