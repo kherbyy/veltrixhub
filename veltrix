@@ -1,6 +1,23 @@
 local Players = game:GetService("Players")
 local LocalPlayer = Players.LocalPlayer
 
+local YOUR_KEY_SYSTEM_URL = "https://your-key-system.com/api/verify"
+
+local function verifyKey(key)
+    local success, result = pcall(function()
+        local response = game:HttpGet(YOUR_KEY_SYSTEM_URL .. "?key=" .. key)
+        local data = game:GetService("HttpService"):JSONDecode(response)
+        return data
+    end)
+    
+    if success and result then
+        if result.valid == true and result.expires then
+            return true, result.expires
+        end
+    end
+    return false, nil
+end
+
 local RunService = game:GetService("RunService")
 local PathfindingService = game:GetService("PathfindingService")
 local Camera = workspace.CurrentCamera
@@ -115,12 +132,12 @@ local Window = Luna:CreateWindow({
 	KeySettings = {
 		Title = "Veltrix",
 		Subtitle = "Key System",
-		Note = "Enter the key to access Veltrix. Key: veltrix123",
+		Note = "Enter your key to access Veltrix. Your key has an expiration date.",
 		SaveInRoot = false,
 		SaveKey = true,
-		Key = {"veltrix123"},
+		Key = {},
 		SecondAction = {
-			Enabled = true,
+			Enabled = false,
 			Type = "Link",
 			Parameter = ""
 		}
@@ -1757,7 +1774,7 @@ LocalPlayer.CharacterRemoving:Connect(resetState)
 
 Luna:Notification({
     Title = "Veltrix",
-    Content = "Access Granted!",
+    Content = "Access Granted!.",
     Icon = "check_circle",
     ImageSource = "Material"
 })
